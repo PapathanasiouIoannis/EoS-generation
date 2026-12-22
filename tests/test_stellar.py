@@ -81,6 +81,44 @@ class StellarContracts(unittest.TestCase):
             )
         )
 
+    def test_stable_prefix_stops_before_a_gap_flat_step_or_decline(self):
+        from eos_generation.stellar import _fixed_mass_result, _sequence_frame
+        from eos_generation.storage import _saved_stable_prefix
+
+        for interruption in (None, 1.3, 1.1):
+            with self.subTest(interruption=interruption):
+                masses = iter([None, 1.0, 1.3, interruption, 1.8])
+
+                def fake_star(_eos, pressure, **kwargs):
+                    mass = next(masses)
+                    if mass is None:
+                        raise ValueError("synthetic sequence failure")
+                    return SimpleNamespace(
+                        mass=mass, radius=12.,
+                        curve_row=(mass, 12., 400., pressure, 100., 0.5, 0.),
+                    )
+
+                settings = replace(DEFAULT_CONFIG.tov, sequence_points=5, grid_pressure_min_log=1.)
+                with patch("eos_generation.stellar.solve_star", side_effect=fake_star):
+                    evidence = solve_sequence(
+                        continuous_eos, p_max_causal=10., settings=settings,
+                        calculate_tidal=False, return_sequence_evidence=True, retain_profiles=False,
+                    )
+                self.assertEqual(evidence.sampled_peak_row[0], 1.8)
+                self.assertEqual(evidence.max_mass_stable, 1.3)
+                self.assertEqual([row[0] for row in evidence.stable_sequence], [1., 1.3])
+                with patch("eos_generation.stellar.solve_star") as solver:
+                    result, star = _fixed_mass_result(continuous_eos, evidence, 1.4, None, None)
+                solver.assert_not_called()
+                self.assertIsNone(star)
+                self.assertEqual(result["status"], "unavailable_not_bracketed")
+                frame = _sequence_frame("test", "pilot", evidence)
+                self.assertEqual(frame.loc[frame.is_on_successful_stable_prefix.eq(True),
+                                           "attempted_index"].tolist(), [1, 2])
+                # Even historical argmax flags cannot authorize a root beyond the gap.
+                frame["is_on_successful_stable_prefix"] = frame.calculation_status.eq("success")
+                self.assertEqual(_saved_stable_prefix(frame).attempted_index.tolist(), [1, 2])
+
     def test_newtonian_n1_polytrope_weak_field_limit(self) -> None:
         k_value = 1.0e-3
         b_value = 1.0e-3

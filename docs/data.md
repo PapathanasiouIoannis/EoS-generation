@@ -38,6 +38,12 @@ operational solver controls are bound into plans and saved with results.
 | `data/maximum_mass.csv` | Bracketed/refined maximum status, signed secants, endpoint limitation and refinement call evidence |
 | `data/SHA256SUMS.txt` | Exact coverage of the data files, excluding the manifest itself |
 
+New case tables report a retained endpoint only for accepted cases. The raw
+gate retains candidate crossings for rejected cases. Older packets can list
+a candidate endpoint in the case table, so always check the case status.
+The stellar convergence map uses the shared physical ID for the control.
+Older packets may use `direct` in that map.
+
 Units: energy density includes rest mass and is in MeV fm^-3; pressure uses the
 same units; sound speed squared is dimensionless (`c=1`); baryon density is in
 fm^-3; effective chemical potential is in MeV; stellar mass is gravitational solar
@@ -90,6 +96,13 @@ unrelated cases. Line styles distinguish amplitudes or response qualifiers; use
 filters for detailed comparisons when many curves overlap. The figure record
 and notebook color key identify each geometry's color.
 
+M–R, Λ and Love-number curves show the full successful sequence with gaps
+at failures. Crosses mark points outside the saved stable prefix where that
+flag is available. Fixed-radius plots keep all solved targets and distinguish
+maximum-mass threshold passes, results below threshold and unresolved maxima.
+The threshold comes from the same case and stage as the radius. Screening
+is unavailable when the corresponding evidence was never saved.
+
 The sequence Λ plot defaults to a logarithmic y axis over the full saved range,
 so very large low-mass values do not flatten the higher-mass region. Set
 `lambda_scale="linear"`, `lambda_mass_limits=(1.0, 2.2)` and/or
@@ -108,7 +121,9 @@ Notebook previews choose unique paths without creating files. The public Python
 and CLI default destination remains deterministic; specify a fresh destination
 for another CLI/Python run. Re-executing a completed notebook plan loads the
 intact matching result. A failed/incomplete destination instead requires another
-preview, preserving its evidence. Notebook load mode is independent of the
+preview, preserving its evidence. The notebook selects the latest complete
+run by saved completion time, using file modification time only if all
+completion timestamps are unavailable. Load mode works independently of the
 current configuration and requires no in-memory result from an earlier session.
 
 The notebook has one Markdown introduction and one executable cell. Its documented
@@ -123,7 +138,16 @@ failed roots, unresolved maxima and unavailable tidal capabilities.
 Diagnostics retain the governed baseline and accepted signed endpoint cases per
 geometry for radial/baryonic profiles. Paired responses require matching signed
 amplitudes and successful fixed-mass results; numerical-error summaries require
-multiple stellar stages. Setting diagnostics on does not guarantee those tables.
+multiple stellar stages. Signed responses match the exact target mass and
+opposite amplitudes within one geometry. Resolution requires valid evidence
+for both signs and the control at every requested stage. The common comparison
+scale is half the sum of the two signed stage spans plus the control span,
+where each span is the largest minus smallest saved value. A single stage,
+incomplete evidence or a zero comparison scale leaves the ratios and resolution
+flags blank. Positive scales retain the floating-point lower bound. A positive
+flag only indicates that the absolute response exceeds
+this measured scale. Older packets used a floating-point floor alone for this
+comparison. Setting diagnostics on does not guarantee those tables.
 All retained diagnostic tables, including absolute baryonic observables, paired
 responses and numerical-error summaries, are inspectable through the notebook
 table selector and `ExperimentResult.table()`.

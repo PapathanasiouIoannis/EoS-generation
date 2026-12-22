@@ -172,7 +172,11 @@ numerical or physical role,
 and a tidal result remains unavailable if the required capability is not
 established.
 
-Fixed-mass observables require a true bracket on the successful stable branch.
+A fixed-mass bracket requires adjacent pressure attempts on the first increasing
+sequence of successful masses. Leading failed attempts remain recorded. Once
+the first attempt succeeds, a failure, flat step or mass decrease ends the
+eligible prefix. A later higher sampled peak cannot extend that prefix. This
+criterion uses sampled masses and does not establish radial-mode stability.
 A maximum mass is marked resolved only after the turning point is bracketed
 and refined; the largest sampled mass is not automatically a maximum. An
 early retained causal endpoint can leave valid requested fixed-mass

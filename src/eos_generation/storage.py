@@ -310,6 +310,8 @@ def validate_run(
             raise ValueError(
                 "reconstruction coverage differs from accepted physical cases"
             )
+        raw_groups = raw.groupby("case_id", sort=False)
+        eos_groups = eos.groupby("case_id", sort=False)
         for case_id, group in cases.groupby("physical_case_id", sort=False):
             if group.status.nunique() != 1 or group.failure_reason.nunique() != 1:
                 raise ValueError("logical aliases disagree on outcome")
@@ -326,7 +328,7 @@ def validate_run(
                 raise ValueError(f"inconsistent complete raw assessment: {case_id}")
             if gate.get("clipping_clamping_smoothing_repair") != "none":
                 raise ValueError("raw proposal was repaired")
-            samples = raw.loc[raw.case_id.eq(case_id)]
+            samples = raw_groups.get_group(case_id)
             eps = samples.epsilon_mev_fm3.to_numpy(float)
             domain = gate["complete_proposed_retained_domain_mev_fm3"]
             if (
@@ -378,7 +380,7 @@ def validate_run(
                 or retained.get("resolution_certified") is not True
             ):
                 raise ValueError("accepted case lacks a certified retained prefix")
-            table = eos.loc[eos.case_id.eq(case_id)]
+            table = eos_groups.get_group(case_id)
             columns = [
                 "epsilon_mev_fm3",
                 "pressure_mev_fm3",
@@ -524,7 +526,9 @@ def validate_run(
                     raise ValueError(
                         "stellar attempts are missing or differ from the sequence evidence"
                     )
-                if rows.attempted_index.duplicated().any() or not np.all(
+                if not np.array_equal(
+                    np.sort(rows.attempted_index), np.arange(len(rows))
+                ) or not np.all(
                     np.diff(
                         rows.sort_values(
                             "attempted_index"
@@ -600,22 +604,7 @@ def validate_run(
                                 row.legacy_execution_role
                             )
                         ]
-                    population = population.loc[
-                        population.calculation_status.eq("success")
-                    ].sort_values("central_pressure_mev_fm3")
-                    if "is_on_successful_stable_prefix" in population:
-                        population = population.loc[
-                            population.is_on_successful_stable_prefix.eq(True)
-                        ]
-                    else:
-                        peaks = np.flatnonzero(
-                            population.is_sampled_peak.to_numpy(bool)
-                        )
-                        if len(peaks) != 1:
-                            raise ValueError(
-                                "legacy successful stable-prefix evidence is missing"
-                            )
-                        population = population.iloc[: peaks[0] + 1]
+                    population = _saved_stable_prefix(population)
                     masses = population.Mass.to_numpy(float)
                     if (
                         len(masses) < 2
@@ -709,6 +698,34 @@ def validate_run(
         "scientific_solver_calls": 0,
         "filesystem_writes": 0,
     }
+
+
+def _saved_stable_prefix(attempts: pd.DataFrame) -> pd.DataFrame:
+    """Reconstruct eligibility before checking any claimed fixed-mass bracket."""
+    from .tov import _stable_prefix_length
+
+    pressure = "central_pressure_mev_fm3"
+    ordered = attempts.sort_values(pressure)
+    successes = ordered.loc[ordered.calculation_status.eq("success")]
+    count = _stable_prefix_length(
+        ordered[pressure].to_numpy(float),
+        successes[pressure].to_numpy(float),
+        successes.Mass.to_numpy(float),
+    )
+    prefix = successes.iloc[:count]
+    if "attempted_index" in prefix and not np.all(np.diff(prefix.attempted_index) == 1):
+        raise ValueError("stable prefix contains nonadjacent pressure attempts")
+    if "segment_id" in prefix and prefix.segment_id.nunique(dropna=False) > 1:
+        raise ValueError("stable prefix crosses a sequence segment boundary")
+    if "is_on_successful_stable_prefix" in prefix:
+        if not prefix.is_on_successful_stable_prefix.eq(True).all():
+            raise ValueError("successful stable prefix lacks saved branch evidence")
+    else:
+        peaks = np.flatnonzero(successes.is_sampled_peak.to_numpy(bool))
+        if len(peaks) != 1:
+            raise ValueError("legacy successful stable-prefix evidence is missing")
+        prefix = prefix.iloc[: peaks[0] + 1]
+    return prefix
 
 
 def ast_literal_bracket(value: Any) -> tuple[float, float]:

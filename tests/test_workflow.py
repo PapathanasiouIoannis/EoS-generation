@@ -96,6 +96,7 @@ def test_flat_packet_raw_rejections_and_no_overwrite(saved_run):
     cases = result.case_table
     assert set(cases.loc[cases.amplitude.eq(-2), "status"]) == {"rejected"}
     assert cases.loc[cases.amplitude.eq(-2), "failure_reason"].notna().all()
+    assert cases.retained_endpoint_epsilon_mev_fm3.notna().equals(cases.status.eq("accepted"))
     assert set(result.thermodynamic_profiles.case_id) == set(
         cases.loc[cases.status.eq("accepted"), "physical_case_id"]
     )
@@ -411,6 +412,9 @@ thermodynamics.build_consistent_baseline = forbidden
 thermodynamics.build_windowed_eos = forbidden
 stellar._run_stellar = forbidden
 stellar.solve_star = forbidden
+from eos_generation import storage
+from unittest.mock import Mock
+storage.validate_run = Mock(wraps=storage.validate_run)
 """
         ),
     )
@@ -419,18 +423,15 @@ stellar.solve_star = forbidden
         for cell in notebook.cells
         if cell.cell_type == "code" and "NOTEBOOK_SETTINGS = {" in cell.source
     )
-    control.source = control.source.replace(
-        'ACTION = "plan"', 'ACTION = "load"'
-    ).replace('PLOTS = "auto"', 'PLOTS = "none"')
-    control.source = control.source.replace(
+    from test_notebook import configured_code
+
+    notebook.cells.append(nbformat.v4.new_code_cell("storage.validate_run.assert_called_once()"))
+    control.source = configured_code(
+        control.source, ACTION="load", PLOTS="none", SETTINGS_SOURCE="json",
+        CONFIG_FILE="missing-config.json",
+    ).replace(
         'RUNS = ROOT / "runs"',
         "RUNS = Path(" + repr(str(result.experiment_path.parent)) + ")",
-    )
-    control.source = control.source.replace(
-        'CONFIG_FILE = "configs/quickstart.json"', 'CONFIG_FILE = "missing-config.json"'
-    )
-    control.source = control.source.replace(
-        'SETTINGS_SOURCE = "notebook"', 'SETTINGS_SOURCE = "json"'
     )
     before = {p: sha256(p) for p in result.experiment_path.rglob("*") if p.is_file()}
     NotebookClient(
@@ -439,6 +440,9 @@ stellar.solve_star = forbidden
         kernel_name="python3",
         resources={"metadata": {"path": str(root)}},
     ).execute(env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    assert "Viewing saved run:" in "".join(
+        output.get("text", "") for output in control.outputs
+    )
     assert before == {
         p: sha256(p) for p in result.experiment_path.rglob("*") if p.is_file()
     }
@@ -580,20 +584,21 @@ def test_flat_stellar_route_keeps_failure_gaps_and_requested_products(tmp_path, 
                         "tidal_status": (
                             None if index == 1 else "validated_lambda_validation_v1"
                         ),
-                        "is_on_successful_stable_prefix": index != 1,
+                        "is_on_successful_stable_prefix": index == 0,
                     }
                 )
             evidence[case_id + ":" + stage] = {
                 "attempted_count": 3,
                 "successful_count": 2,
                 "failed_count": 1,
-                "stable_prefix_count": 2,
+                "stable_prefix_count": 1,
             }
         return (
             pd.DataFrame(rows),
             pd.DataFrame(),
             {
                 "maximum_mass_rows": [],
+                "cases": {"direct": {}, **{key: {} for key in generated}},
                 "maximum_mass_reports": {},
                 "sequence_evidence": evidence,
             },
@@ -607,6 +612,28 @@ def test_flat_stellar_route_keeps_failure_gaps_and_requested_products(tmp_path, 
     assert not (result.data_path / "maximum_mass.csv").exists()
     assert result.stellar_sequences.calculation_status.eq("failed").sum() == 2
     assert result.stellar_sequences.case_id.nunique() == 2
+    assert set(result.metadata["certificates"]["stellar"]["cases"]) == set(
+        result.stellar_sequences.case_id
+    )
+
+    # A resealed historical-style prefix must not bridge the failed middle attempt.
+    from eos_generation.storage import seal, write_csv_atomic
+
+    stars = result.stellar_sequences
+    stars["is_on_successful_stable_prefix"] = stars.calculation_status.eq("success")
+    write_csv_atomic(stars, result.data_path / "stars.csv")
+    forged = pd.DataFrame([{
+        "case_id": stars.case_id.iloc[0],
+        "stage": stars.stage.iloc[0],
+        "status": "bracketed_and_solved",
+        "target_mass_msun": 1.1,
+        "central_pressure_mev_fm3": 3.0,
+        "bracket_pressure_mev_fm3": "[2.0, 4.0]",
+    }])
+    write_csv_atomic(forged, result.data_path / "fixed_mass.csv")
+    seal(result.data_path)
+    with pytest.raises(ValueError, match="successful stable prefix"):
+        load_experiment(result.experiment_path)
 
 
 def test_diagnostics_are_scoped_per_geometry_without_new_solver_calls(tmp_path):
@@ -673,3 +700,105 @@ def test_diagnostics_are_scoped_per_geometry_without_new_solver_calls(tmp_path):
     assert saved.geometry_index.value_counts().to_dict() == {1: 3, 2: 3}
     assert set(saved.case_id) == {"baseline", *generated}
     assert evidence["selected_case_ids_by_geometry"]["1"][0] == "baseline"
+
+
+def test_latest_run_uses_completion_time_after_copy(tmp_path):
+    import json
+    import os
+    from eos_generation import experiment
+
+    for folder, day, modified in (("older", 1, 200), ("latest-run", 2, 100)):
+        path = tmp_path / folder / "data/run.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({
+            "status": "complete", "completed_utc": f"2026-10-0{day}T12:00:00Z"
+        }))
+        os.utime(path, (modified, modified))
+    with patch.object(experiment, "load_experiment") as load:
+        experiment._load_saved_run(tmp_path)
+    load.assert_called_once_with(tmp_path / "latest-run")
+
+
+def test_baryonic_controls_collected_for_every_geometry(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    from eos_generation import diagnostics, experiment
+
+    configs = experiment._configs(ExperimentSettings.from_values(
+        calculation="stellar", diagnostics="on", center=(200, 250), amplitudes=(0,),
+    ))
+    stage = configs[0].tov_stages[-1].name
+
+    class Control:
+        pressure_min_mev_fm3 = 1e-10
+
+        def __call__(self, pressure):
+            return pressure, 0.1
+
+        def energy_density_from_pressure(self, pressure):
+            return pressure
+
+    baseline = SimpleNamespace(
+        eos=Control(), consistent_baryon_density_from_energy_density=lambda value: value
+    )
+    star = SimpleNamespace(
+        radius_profile=[1, 2, 3], mass_profile=[0.1, 0.8, 1.4], radius=3, mass=1.4,
+        central_energy_density=10,
+    )
+    monkeypatch.setattr(diagnostics, "pressure_profile_from_solved_star",
+                        lambda *args, **kwargs: np.array([3., 2., 1.]))
+    monkeypatch.setattr(diagnostics, "baryon_number_from_profile",
+                        lambda *args, **kwargs: SimpleNamespace(
+                            to_dict=lambda: {"baryonic_mass_msun": 1.5}))
+    fixed = pd.DataFrame([dict(
+        case_id="control", stage=stage, status="bracketed_and_solved",
+        target_mass_msun=1.4, radius_km=3., k2=None, lambda_dimensionless=None,
+    )])
+    sequence = pd.DataFrame([dict(
+        case_id="control", stage=stage, calculation_status="success",
+        is_on_successful_stable_prefix=True, P_Central=2.,
+    )])
+    diagnostics.write_diagnostics(
+        packet=tmp_path, configs=configs, baseline=baseline, generated={},
+        sequences=sequence, fixed=fixed, stars={("direct", stage, 1.4): star},
+        baseline_id="control",
+    )
+    table = pd.read_csv(tmp_path / "baryonic_observables.csv")
+    assert table.geometry_index.tolist() == [1, 2]
+    assert table.case_id.tolist() == ["control", "control"]
+
+
+def test_exact_response_pairs_and_measured_envelopes():
+    from types import SimpleNamespace
+    from eos_generation.diagnostics import _fixed_response_rows
+
+    rows = []
+    for stage, shift in (("first", 0.25), ("final", 0)):
+        for mass in (1.4, 1.400001):
+            for amplitude, radius in ((0, 12), (0.1000001, 15), (0.1, 13), (-0.1, 11)):
+                rows.append(dict(
+                    case_id=str(amplitude), stage=stage, amplitude=amplitude,
+                    delta_mev_fm3=40, target_mass_msun=mass, status="bracketed_and_solved",
+                    radius_km=radius + shift, tidal_status="failed_closed",
+                    k2=0.1, lambda_dimensionless=500.,
+                ))
+    fixed = pd.DataFrame(rows)
+    config = SimpleNamespace(tov_stages=[SimpleNamespace(name="final")])
+    pairs, errors = _fixed_response_rows(fixed[fixed.stage.eq("final")], config)
+    assert not errors and len(pairs) == 2
+    assert {row["target_mass_msun"] for row in pairs} == {1.4, 1.400001}
+    for row in pairs:
+        assert row["amplitude"] == 0.1 and row["odd_response"] == 1
+        assert row["odd_resolved"] is None and row["even_resolved"] is None
+        assert row["odd_over_numerical_envelope"] is None
+    config.tov_stages.insert(0, SimpleNamespace(name="first"))
+    identical = fixed.assign(radius_km=12.0)
+    zero_span, _ = _fixed_response_rows(identical, config)
+    assert len(zero_span) == 2 and all(row["even_resolved"] is None for row in zero_span)
+    pairs, errors = _fixed_response_rows(fixed, config)
+    assert len(errors) == 8 and len(pairs) == 2
+    assert all(row["odd_over_numerical_envelope"] == 2.0 for row in pairs)
+    assert all(row["odd_resolved"] and not row["even_resolved"] for row in pairs)
+    fixed.loc[fixed.stage.eq("first") & fixed.amplitude.eq(0), "status"] = "failed"
+    pairs, _ = _fixed_response_rows(fixed, config)
+    assert len(pairs) == 2 and all(row["odd_resolved"] is None for row in pairs)

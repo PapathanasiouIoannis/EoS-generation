@@ -181,7 +181,8 @@ def test_overlay_has_geometry_colors_one_baseline_and_preserves_failed_gaps(save
     deformed = [call for call in calls if call[2]["label"].startswith("G")]
     assert {call[2]["label"] for call in deformed} == {"G1; A=0.1", "G2; A=0.1"}
     assert len({call[2]["color"] for call in deformed}) == 2
-    for x, y, _ in calls:
+    for x, y, options in calls:
+        assert options["marker"] == "x" and options["markevery"] == [2]
         assert list(x) == [12, 12, 12]  # radius remains on x
         assert y[0] == 1 and np.isnan(y[1]) and y[2] == 1.2
     assert not plt.get_fignums()
@@ -301,3 +302,17 @@ def test_many_geometry_overlay_uses_one_image_with_color_key(saved_tables):
     colors = _geometry_colors(range(1, 27))
     assert len(set(colors.values())) == 26
     assert _render("mr", pd.concat(rows), pd.concat(declarations), saved_tables.data_path) == ["mr.png"]
+
+
+def test_radius_keeps_all_screening_outcomes(saved_tables):
+    path = saved_tables.data_path / "maximum_mass.csv"
+    maximum = pd.read_csv(path)
+    maximum["maximum_mass_threshold_msun"] = 1.95
+    maximum["maximum_mass_resolved"] = [True, True, False]
+    maximum["passes_maximum_mass_threshold"] = [True, False, None]
+    maximum.to_csv(path, index=False)
+    cases, frames, _, _ = _prepare(saved_tables, fixed_masses=1.2)
+    radius = frames["fixed_radius"]
+    assert radius.screening.tolist() == ["passes", "below", "unresolved"]
+    assert radius.radius_km.notna().all()
+    assert _render("fixed_radius", radius, cases, saved_tables.data_path) == ["fixed_radius.png"]

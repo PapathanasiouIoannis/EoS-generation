@@ -195,14 +195,15 @@ def _notebook_display_options(plots, tables, table_rows, *, view=None):
 
 def _notebook_inspect(
     result, *, selection, plots="auto", tables="auto", table_rows=12, regenerate=False,
-    view=None,
+    view=None, report=None,
 ):
     """Display saved evidence, selections and figures without scientific work."""
     from IPython.display import Image, display
     from .storage import strict_json
 
     names = _notebook_display_options(plots, tables, table_rows, view=view)
-    report = validate_experiment(result.experiment_path)
+    if report is None:
+        report = validate_experiment(result.experiment_path)
     if not report["passed"]:
         raise ValueError("Saved run failed validation: " + "; ".join(report["errors"]))
     print("Viewing saved run:", result.experiment_path)
@@ -243,9 +244,12 @@ def _notebook_inspect(
         s["name"] for s in result.metadata["numerical_profile"].get("tov_stages", [])
     ]
     print("Saved amplitudes:", sorted(cases.amplitude.unique().tolist()))
-    print("Saved fixed-mass targets (M_sun):", list(result.settings.fixed_masses))
+    if "fixed_mass" in result.settings.requested_observables:
+        print("Saved fixed-mass targets (M_sun):", list(result.settings.fixed_masses))
     print("Valid STAGE choices:", ["final", *stages])
-    print("Diagnostic scope:", result.metadata.get("diagnostics", "off"))
+    diagnostics = result.metadata["certificates"].get("diagnostics", {})
+    print("Diagnostic scope:", diagnostics.get("case_policy", result.settings.diagnostics))
+    print("Calculation source SHA-256:", result.metadata["source_identity"]["sha256"])
     inventory = []
     frames = {}
     for name, meaning in _TABLE_DESCRIPTIONS.items():
@@ -262,14 +266,18 @@ def _notebook_inspect(
     _notebook_details(
         "Saved table inventory; use TABLES to choose previews", pd.DataFrame(inventory)
     )
-    availability = result.available_plots(**selection)
+    from .plotting import _prepare, _publish_figures, _view_options
+
+    prepared = _prepare(result, **selection)
+    _, _, availability, _ = prepared
     print("Plot availability for the selected saved values:")
-    display(pd.DataFrame(availability["plots"]))
+    display(pd.DataFrame(availability))
     if plots == "none":
         print("Plotting disabled. No scientific calculation was requested.")
         return frames
-    folder = result.generate_plots(
-        figures=plots, regenerate=regenerate, **selection, **(view or {})
+    folder = _publish_figures(
+        result, prepared, figures=plots, regenerate=regenerate,
+        view=_view_options(**(view or {})),
     )
     record = strict_json(folder / "figures.json")
     print("Figure folder:", folder)
@@ -341,6 +349,7 @@ def _saved_runs(runs_directory) -> pd.DataFrame:
                 "observables": ", ".join(metadata.get("requested_observables", [])),
                 "diagnostics": settings.get("diagnostics", "unknown"),
                 "detail": detail,
+                "completed_utc": metadata.get("completed_utc"),
                 "modified": changed,
             }
         )
@@ -358,27 +367,37 @@ def _saved_runs(runs_directory) -> pd.DataFrame:
             "observables",
             "diagnostics",
             "detail",
+            "completed_utc",
             "modified",
         ],
     )
 
 
-def _load_saved_run(runs_directory, selection="latest"):
+def _load_saved_run(runs_directory, selection="latest", *, inventory=None, with_report=False):
     """Load a selected saved run; a missing/corrupt run never falls back silently."""
     root = Path(runs_directory).resolve()
     if selection == "latest":
-        candidates = _saved_runs(root)
+        candidates = _saved_runs(root) if inventory is None else inventory
         candidates = candidates.loc[candidates.status.eq("complete")]
         if candidates.empty:
             raise ValueError(
                 "No completed saved runs are available. Review a new plan and execute it first; failed/incomplete runs cannot be plotted."
             )
-        path = Path(candidates.sort_values("modified").iloc[-1].path)
+        completed = pd.to_datetime(
+            candidates.completed_utc, format="ISO8601", utc=True, errors="coerce"
+        )
+        # Older imported packets may lack completion timestamps.
+        if completed.notna().any():
+            path = Path(candidates.loc[completed.idxmax(), "path"])
+        else:
+            path = Path(candidates.sort_values("modified").iloc[-1].path)
     else:
         path = (root / selection).resolve()
         if path.parent != root:
             raise ValueError("Select a run folder name from the saved-run list")
     try:
+        if with_report:
+            return _load_with_report(path)
         return load_experiment(path)
     except ValueError as exc:
         raise ValueError(
@@ -734,8 +753,9 @@ def _outcomes(rows, reports):
                 "status": label,
                 "failure_reason": failure.get("reason", ""),
                 "retained_endpoint_epsilon_mev_fm3": (
-                    report.get("retained_domain") or {}
-                ).get("epsilon_max_mev_fm3"),
+                    (report.get("retained_domain") or {}).get("epsilon_max_mev_fm3")
+                    if label == "accepted" else None
+                ),
             }
         )
     return pd.DataFrame(result)
@@ -955,6 +975,9 @@ def run_experiment(plan: ExperimentPlan, *, execute: bool = False) -> Experiment
             for frame in (sequences, fixed, maximum):
                 if "case_id" in frame:
                     frame.loc[frame.case_id.eq("direct"), "case_id"] = a0
+            case_reports = convergence.get("cases", {})
+            if "direct" in case_reports:
+                case_reports[a0] = case_reports.pop("direct")
             reports_max = convergence.get("maximum_mass_reports", {})
             convergence["maximum_mass_reports"] = {
                 key.replace("direct:", a0 + ":", 1): value
@@ -1004,13 +1027,19 @@ def run_experiment(plan: ExperimentPlan, *, execute: bool = False) -> Experiment
 
 
 def load_experiment(path: str | Path) -> ExperimentResult:
+    result, _ = _load_with_report(path)
+    return result
+
+
+def _load_with_report(path: str | Path) -> tuple[ExperimentResult, dict[str, Any]]:
+    """Share the validation report within a single notebook load action."""
     from .storage import strict_json, validate_run
 
     destination = Path(path).resolve()
     report = validate_run(destination)
     if not report["passed"]:
         raise ValueError("invalid run: " + "; ".join(report["errors"]))
-    return ExperimentResult(destination, strict_json(destination / "data/run.json"))
+    return ExperimentResult(destination, strict_json(destination / "data/run.json")), report
 
 
 def validate_experiment(path: str | Path) -> dict[str, Any]:
