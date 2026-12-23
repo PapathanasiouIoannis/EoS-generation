@@ -38,6 +38,7 @@ from .tov import (
     _freeze_rows,
     _require_finite,
     _resolved_discontinuities,
+    _stable_prefix_length,
     solve_star,
 )
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -428,8 +429,7 @@ def solve_sequence(
                 raise
 
     for attempted_index, pc in enumerate(pressures):
-        if return_sequence_evidence:
-            attempted_pressures.append(float(pc))
+        attempted_pressures.append(float(pc))
         try:
             if parallel_outcomes is None:
                 kwargs = {
@@ -541,12 +541,9 @@ def solve_sequence(
 
     curve_array = np.array(curve_data)
     mass_array = curve_array[:, 0]
-    radius_array = curve_array[:, 1]
-    lambda_array = curve_array[:, 2]
-    pressure_array = curve_array[:, 3]
-    density_array = curve_array[:, 4]
-    cs2_array = curve_array[:, 5]
-    eps_surf_array = curve_array[:, 6]
+    prefix_length = _stable_prefix_length(
+        attempted_pressures, curve_array[:, 3], mass_array
+    )
     max_mass_index = int(np.argmax(mass_array))
 
     if return_sequence_evidence:
@@ -567,30 +564,12 @@ def solve_sequence(
         )
         sampled_secants = _sampled_mass_secants(full_sequence_evidence)
 
-    mass_stable = mass_array[: max_mass_index + 1]
-    radius_stable = radius_array[: max_mass_index + 1]
-    lambda_stable = lambda_array[: max_mass_index + 1]
-    pressure_stable = pressure_array[: max_mass_index + 1]
-    density_stable = density_array[: max_mass_index + 1]
-    cs2_stable = cs2_array[: max_mass_index + 1]
-    eps_surf_stable = eps_surf_array[: max_mass_index + 1]
-    curve_stable = [
-        [mass, radius, lambda_value, pressure, density, cs2, surface_density]
-        for mass, radius, lambda_value, pressure, density, cs2, surface_density in zip(
-            mass_stable,
-            radius_stable,
-            lambda_stable,
-            pressure_stable,
-            density_stable,
-            cs2_stable,
-            eps_surf_stable,
-        )
-    ]
-    dense_profiles_stable = dense_profiles[: max_mass_index + 1]
-    max_mass_stable = float(mass_stable[max_mass_index])
+    curve_stable = curve_array[:prefix_length].tolist()
+    dense_profiles_stable = dense_profiles[:prefix_length]
+    max_mass_stable = float(mass_array[prefix_length - 1])
     if return_sequence_evidence:
         stable_tidal_diagnostics = (
-            tidal_diagnostics[: max_mass_index + 1]
+            tidal_diagnostics[:prefix_length]
             if return_tidal_diagnostics
             else None
         )
@@ -609,7 +588,7 @@ def solve_sequence(
                 tuple(lambda_diagnostic_objects) if return_tidal_diagnostics else None
             ),
             stable_lambda_diagnostics=(
-                tuple(lambda_diagnostic_objects[: max_mass_index + 1])
+                tuple(lambda_diagnostic_objects[:prefix_length])
                 if return_tidal_diagnostics
                 else None
             ),
@@ -627,7 +606,7 @@ def solve_sequence(
             curve_stable,
             dense_profiles_stable,
             max_mass_stable,
-            tidal_diagnostics[: max_mass_index + 1],
+            tidal_diagnostics[:prefix_length],
         )
     return curve_stable, dense_profiles_stable, max_mass_stable
 
@@ -1967,10 +1946,7 @@ def _stellar_convergence_from_saved_tables(
         ):
             rows = fixed.loc[
                 fixed["case_id"].astype(str).eq(str(case_id))
-                & np.isclose(
-                    pd.to_numeric(fixed["target_mass_msun"], errors="coerce"),
-                    target_mass,
-                )
+                & fixed["target_mass_msun"].eq(target_mass)
             ]
             case_report["fixed_masses"][str(target_mass)] = {}
             for observable, is_tidal in (

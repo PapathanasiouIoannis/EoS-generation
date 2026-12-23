@@ -216,6 +216,30 @@ def _selector(values, name, declared):
     return items
 
 
+def _radius_screening(frame, maximum):
+    """Attach the recorded maximum-mass decision without dropping any radius."""
+    required = {
+        "maximum_mass_resolved",
+        "passes_maximum_mass_threshold",
+        "maximum_mass_threshold_msun",
+    }
+    if maximum.empty or not required.issubset(maximum):
+        return frame
+    keys = ["case_id", "stage"]
+    if "legacy_execution_role" in frame:
+        keys.append("legacy_execution_role")
+    screened = frame.merge(
+        maximum[keys + sorted(required)], on=keys, how="left", validate="many_to_one"
+    )
+    resolved = screened.maximum_mass_resolved.eq(True)
+    passed = screened.passes_maximum_mass_threshold
+    screened["screening"] = "unavailable"
+    screened.loc[screened.maximum_mass_resolved.eq(False), "screening"] = "unresolved"
+    screened.loc[resolved & passed.eq(True), "screening"] = "passes"
+    screened.loc[resolved & passed.eq(False), "screening"] = "below"
+    return screened
+
+
 def _prepare(
     result, *, geometry=None, amplitudes=None, fixed_masses=None, stage="final"
 ):
@@ -332,6 +356,8 @@ def _prepare(
         ):
             valid &= False
         frame.loc[~valid, y] = np.nan
+        if name == "fixed_radius":
+            frame = _radius_screening(frame, tables["maximum_mass"])
         prepared[name] = frame
         count = int(valid.sum())
         report.append(
@@ -586,10 +612,17 @@ def _render(
                 # A log view cannot display nonpositive values; retain a gap,
                 # never clamp/repair a saved quantity or alter its status.
                 values[values <= 0] = np.nan
+            marker = "o" if response else None
+            markevery = None
+            if _table == "stars" and "is_on_successful_stable_prefix" in group:
+                marker = "x"
+                markevery = np.flatnonzero(
+                    group.is_on_successful_stable_prefix.eq(False) & np.isfinite(values)
+                ).tolist()
             axis.plot(
                 group[x], values,
                 linewidth=1.8 if baseline else 1.2,
-                marker="o" if response else None,
+                marker=marker, markevery=markevery,
                 markersize=3, label=label, color=color,
                 linestyle="-" if baseline else styles[detail],
                 zorder=3 if baseline else 2,
@@ -626,11 +659,41 @@ def _render(
                 )
             )
         title = LABELS[name]
+        if _table == "stars":
+            title += " — full sequence"
+            if "is_on_successful_stable_prefix" in frame:
+                title += " (× outside saved stable prefix)"
+        if name == "fixed_radius":
+            if "screening" in frame:
+                thresholds = frame.maximum_mass_threshold_msun.dropna().unique()
+                if len(thresholds) == 1:
+                    title += f" — maximum-mass threshold {thresholds[0]:g} M☉"
+                for status, symbol in (("passes", "o"), ("below", "v"),
+                                       ("unresolved", "x"), ("unavailable", "s")):
+                    points = frame.loc[frame.screening.eq(status) & frame[y].notna()]
+                    if points.empty:
+                        continue
+                    if status != "passes":
+                        axis.scatter(
+                            points[x], points[y], marker=symbol, s=22, linewidths=0.8,
+                            color="0.2", facecolors="none" if symbol != "x" else "0.2",
+                            zorder=5,
+                        )
+                    baseline_handles[status] = Line2D(
+                        [], [], color="0.2", marker=symbol, linestyle="none",
+                        markersize=5, label=f"Maximum mass {status}",
+                    )
+            else:
+                title += " — maximum-mass screening unavailable"
+        if _table == "stars" or name == "fixed_radius":
+            title += "\n"
+        else:
+            title += " — "
         if cases.geometry_index.nunique() == 1:
             d = cases.iloc[0]
-            title += f" — G{d.geometry_index}: ε₀={d.epsilon0_mev_fm3:g}, σ={d.sigma_mev_fm3:g}, Δ={d.delta_mev_fm3:g} MeV fm⁻³"
+            title += f"G{d.geometry_index}: ε₀={d.epsilon0_mev_fm3:g}, σ={d.sigma_mev_fm3:g}, Δ={d.delta_mev_fm3:g} MeV fm⁻³"
         else:
-            title += f" — {cases.geometry_index.nunique()} geometries (ε₀, σ, Δ in MeV fm⁻³)"
+            title += f"{cases.geometry_index.nunique()} geometries (ε₀, σ, Δ in MeV fm⁻³)"
         axis.set(
             xlabel=xlabel, ylabel=ylabel, title=title,
         )
@@ -709,17 +772,27 @@ def plot_experiment(
 ) -> Path:
     """Reuse matching figures or publish a new figure version from saved tables."""
     from .experiment import load_experiment
-    from .storage import MANIFEST, sha256, write_json_atomic
 
     view = _view_options(lambda_scale, lambda_mass_limits, lambda_limits)
     result = load_experiment(path)
-    cases, frames, availability, selection = _prepare(
+    prepared = _prepare(
         result,
         geometry=geometry,
         amplitudes=amplitudes,
         fixed_masses=fixed_masses,
         stage=stage,
     )
+    return _publish_figures(
+        result, prepared, figures=figures, output_path=output_path,
+        regenerate=regenerate, view=view,
+    )
+
+
+def _publish_figures(result, prepared, *, figures, regenerate, view, output_path=None):
+    """Use one validated selection for both availability and rendering."""
+    from .storage import MANIFEST, sha256, write_json_atomic
+
+    cases, frames, availability, selection = prepared
     auto = figures == "auto" or figures == ["auto"] or figures == ("auto",)
     names = (
         [item["name"] for item in availability if item["available"]]

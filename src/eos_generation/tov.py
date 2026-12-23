@@ -648,9 +648,22 @@ class TovMassSecantEvidence:
         }
 
 
+def _stable_prefix_length(attempted, successful, masses) -> int:
+    """Start at the first success and stop at the first gap or non-increasing mass."""
+    indices = np.searchsorted(attempted, successful)
+    if np.any(indices >= len(attempted)) or not np.array_equal(
+        np.asarray(attempted)[indices], successful
+    ):
+        raise ValueError("successful pressures must be present in the attempted sequence")
+    if len(masses) != len(indices) or not np.all(np.isfinite(masses)):
+        raise ValueError("each successful pressure requires a finite mass")
+    stops = np.flatnonzero((np.diff(indices) != 1) | (np.diff(masses) <= 0))
+    return int(stops[0]) + 1 if len(stops) else len(indices)
+
+
 @dataclass(frozen=True)
 class TovSequenceEvidence:
-    """Immutable full-sequence evidence plus the historical stable-prefix view."""
+    """Immutable full-sequence evidence plus the contiguous increasing stable prefix."""
 
     full_sequence: tuple[tuple[float, ...], ...]
     stable_sequence: tuple[tuple[float, ...], ...]
@@ -904,14 +917,17 @@ class TovSequenceEvidence:
                 raise ValueError(
                     "sampled peak or domain-end row does not match full sequence"
                 )
-            if not _rows_equal(stable, full[: peak_index + 1]):
-                raise ValueError("stable TOV view must end at the sampled argmax")
+            prefix_length = _stable_prefix_length(
+                attempted, successful, [row[0] for row in full]
+            )
+            if len(stable) != prefix_length:
+                raise ValueError("stable TOV view must end at the first gap or mass turnover")
             if self.sampled_peak_is_interior != (0 < peak_index < len(full) - 1):
                 raise ValueError(
                     "sampled_peak_is_interior does not match sampled peak index"
                 )
-            if self.max_mass_stable != peak_row[0]:
-                raise ValueError("max_mass_stable must equal the sampled peak mass")
+            if self.max_mass_stable != stable[-1][0]:
+                raise ValueError("max_mass_stable must equal the last stable mass")
 
         endpoint = self.eos_endpoint_pressure
         margin = self.eos_endpoint_margin

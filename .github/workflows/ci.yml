@@ -19,7 +19,8 @@ jobs:
   installed-wheel:
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # setup-python provides the pinned Python 3.12.3 build for Ubuntu 24.04.
+        os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:

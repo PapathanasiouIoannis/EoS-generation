@@ -23,7 +23,7 @@ from .deformation import (
     windowed_gaussian_shape,
 )
 from .numerics import BSk24TrialConfig, DEFAULT_CONFIG
-from .stellar import _tov_settings
+from .stellar import _fixed_mass_observable_convergence, _tov_settings
 from .storage import write_csv_atomic
 from .thermodynamics import (
     BSk24ConsistentBaseline,
@@ -1484,29 +1484,89 @@ def odd_even_response(
     zero: float,
     *,
     amplitude: float,
-    numerical_envelope: float,
-) -> dict[str, float | bool]:
-    """Return paired odd/even response and the central local slope."""
-    values = np.asarray(
-        [positive, negative, zero, amplitude, numerical_envelope], dtype=float
-    )
-    if not np.all(np.isfinite(values)):
-        raise ValueError("odd/even response inputs must be finite")
-    if amplitude <= 0.0 or numerical_envelope < 0.0:
-        raise ValueError("amplitude must be positive and envelope nonnegative")
+    numerical_envelope: float | None,
+) -> dict[str, float | bool | None]:
+    """Report resolution only with a measured, positive numerical envelope."""
+    if not np.all(np.isfinite([positive, negative, zero, amplitude])) or amplitude <= 0:
+        raise ValueError("odd/even inputs must be finite with positive amplitude")
+    if numerical_envelope is not None and (
+        not math.isfinite(numerical_envelope) or numerical_envelope < 0
+    ):
+        raise ValueError("numerical envelope must be finite and nonnegative")
     odd = 0.5 * (positive - negative)
     even = 0.5 * (positive + negative - 2.0 * zero)
-    denominator = max(numerical_envelope, np.finfo(float).eps * max(1.0, abs(zero)))
-    return {
+    result = {
         "amplitude": float(amplitude),
         "odd_response": float(odd),
         "even_response": float(even),
         "local_central_slope_per_unit_A": float(odd / amplitude),
-        "odd_over_numerical_envelope": float(abs(odd) / denominator),
-        "even_over_numerical_envelope": float(abs(even) / denominator),
-        "odd_resolved": bool(abs(odd) > denominator),
-        "even_resolved": bool(abs(even) > denominator),
     }
+    denominator = None
+    if numerical_envelope:
+        roundoff = np.finfo(float).eps * max(1.0, abs(zero))
+        denominator = max(numerical_envelope, roundoff)
+    for name, value in (("odd", odd), ("even", even)):
+        result[name + "_over_numerical_envelope"] = (
+            float(abs(value) / denominator) if denominator is not None else None
+        )
+        result[name + "_resolved"] = (
+            bool(abs(value) > denominator) if denominator is not None else None
+        )
+    return result
+
+
+def _fixed_response_rows(fixed, config):
+    """Match exact signed cases within one geometry and require complete stage spans."""
+    stages = tuple(stage.name for stage in config.tov_stages)
+    values = {}
+    errors = []
+    for (case_id, mass), rows in fixed.groupby(["case_id", "target_mass_msun"]):
+        delta = rows.delta_mev_fm3.iloc[0]
+        amplitude = rows.amplitude.iloc[0]
+        for observable in ("radius_km", "k2", "lambda_dimensionless"):
+            report = _fixed_mass_observable_convergence(
+                rows, observable=observable, requested_stages=stages,
+                tidal_observable=observable != "radius_km",
+            )
+            value = report["values_by_stage"][stages[-1]]
+            if value is None:
+                continue
+            span = report["measured_numerical_envelope"]
+            key = (delta, mass, observable, amplitude)
+            if key in values:
+                raise ValueError("multiple fixed-mass cases for one signed response")
+            values[key] = (value, span)
+            if span is not None:
+                errors.append({
+                    "label": f"{case_id}:{mass}:{observable}",
+                    "observable": observable,
+                    "numerical_envelope": span,
+                    "reference_value": value,
+                })
+
+    paired = []
+    for (delta, mass, observable, amplitude), positive in values.items():
+        if amplitude <= 0:
+            continue
+        negative = values.get((delta, mass, observable, -amplitude))
+        control = values.get((delta, mass, observable, 0.0))
+        if negative is None or control is None:
+            continue
+        # A common conservative bound for both responses includes the control
+        # span used by the even term and half of each signed case's span.
+        envelope = None
+        if all(item[1] is not None for item in (positive, negative, control)):
+            envelope = 0.5 * (positive[1] + negative[1]) + control[1]
+        paired.append({
+            "delta_mev_fm3": delta,
+            "target_mass_msun": mass,
+            "observable": observable,
+            **odd_even_response(
+                positive[0], negative[0], control[0],
+                amplitude=amplitude, numerical_envelope=envelope,
+            ),
+        })
+    return paired, errors
 
 
 def radial_deformation_support(
@@ -1980,7 +2040,7 @@ def _extended_diagnostics(
         )
     baryonic = pd.DataFrame(baryon_rows)
     if not baryonic.empty:
-        write_csv_atomic(baryonic, packet / "baryonic_observables.csv")
+        save_table(baryonic, packet / "baryonic_observables.csv")
         created["baryonic_observables.csv"] = (
             "neutron-rest-mass-convention baryon integral"
         )
@@ -2016,16 +2076,15 @@ def _extended_diagnostics(
     sequence_reference = sequences.loc[
         (sequences.stage == reference_stage.name)
         & (sequences.calculation_status == "success")
+        & sequences.is_on_successful_stable_prefix.eq(True)
     ]
     stable: dict[str, pd.DataFrame] = {}
     for case_id in selected:
         rows = sequence_reference.loc[
             sequence_reference.case_id == case_id
         ].sort_values("P_Central")
-        if rows.empty:
-            continue
-        peak = int(np.argmax(rows.Mass.to_numpy(dtype=float)))
-        stable[case_id] = rows.iloc[: peak + 1]
+        if len(rows) >= 2:
+            stable[case_id] = rows
     if set(selected).issubset(stable):
         lower = max(float(frame.Mass.min()) for frame in stable.values())
         upper = min(float(frame.Mass.max()) for frame in stable.values())
@@ -2071,84 +2130,10 @@ def _extended_diagnostics(
         created["stellar_response_across_mass.csv"] = (
             "common successful stable-prefix response"
         )
-    odd_rows: list[dict[str, Any]] = []
-    reference_fixed = fixed.loc[
-        (fixed.stage == reference_stage.name) & (fixed.status == "bracketed_and_solved")
-    ]
-    zero_cases = reference_fixed.loc[
-        np.isclose(reference_fixed.amplitude, 0.0, equal_nan=False)
-    ]
-    for delta in config.deltas_mev_fm3:
-        zero = zero_cases.loc[np.isclose(zero_cases.delta_mev_fm3, delta)]
-        for amplitude in sorted(
-            {abs(value) for value in config.effective_amplitudes if value != 0.0}
-        ):
-            plus = reference_fixed.loc[
-                np.isclose(reference_fixed.amplitude, amplitude)
-                & np.isclose(reference_fixed.delta_mev_fm3, delta)
-            ]
-            minus = reference_fixed.loc[
-                np.isclose(reference_fixed.amplitude, -amplitude)
-                & np.isclose(reference_fixed.delta_mev_fm3, delta)
-            ]
-            if zero.empty or plus.empty or minus.empty:
-                continue
-            for mass in config.fixed_masses_msun:
-                z = zero.loc[np.isclose(zero.target_mass_msun, mass)]
-                p = plus.loc[np.isclose(plus.target_mass_msun, mass)]
-                m = minus.loc[np.isclose(minus.target_mass_msun, mass)]
-                if z.empty or p.empty or m.empty:
-                    continue
-                for observable in (
-                    "radius_km",
-                    "k2",
-                    "lambda_dimensionless",
-                ):
-                    values = (
-                        float(p.iloc[0][observable]),
-                        float(m.iloc[0][observable]),
-                        float(z.iloc[0][observable]),
-                    )
-                    if not np.all(np.isfinite(values)):
-                        continue
-                    item = odd_even_response(
-                        *values,
-                        amplitude=amplitude,
-                        numerical_envelope=(
-                            np.finfo(float).eps * max(1.0, abs(values[2]))
-                        ),
-                    )
-                    odd_rows.append(
-                        {
-                            "delta_mev_fm3": delta,
-                            "target_mass_msun": mass,
-                            "observable": observable,
-                            **item,
-                        }
-                    )
+    odd_rows, error_rows = _fixed_response_rows(fixed, config)
     if odd_rows:
         save_table(pd.DataFrame(odd_rows), packet / "odd_even_response.csv")
         created["odd_even_response.csv"] = "paired amplitudes with A=0"
-    error_rows: list[dict[str, Any]] = []
-    if len(config.tov_stages) >= 2:
-        for (case_id, target_mass), rows in fixed.loc[
-            fixed.status == "bracketed_and_solved"
-        ].groupby(["case_id", "target_mass_msun"]):
-            for observable in (
-                "radius_km",
-                "k2",
-                "lambda_dimensionless",
-            ):
-                values = pd.to_numeric(rows[observable], errors="coerce").dropna()
-                if len(values) >= 2:
-                    error_rows.append(
-                        {
-                            "label": f"{case_id}:{target_mass:g}:{observable}",
-                            "observable": observable,
-                            "numerical_envelope": float(values.max() - values.min()),
-                            "reference_value": float(values.iloc[-1]),
-                        }
-                    )
     if error_rows:
         save_table(pd.DataFrame(error_rows), packet / "numerical_error_summary.csv")
         created["numerical_error_summary.csv"] = "same-case stage spans"
